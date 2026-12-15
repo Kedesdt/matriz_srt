@@ -1,0 +1,22 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Build
+Debug/
+Release/
+x64/
+x86/
+
+# Arquivos temporários
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tlog
+
+# Binários
+*.exe
+*.dll
+*.lib

@@ -1,0 +1,659 @@
+#include "srt_matriz.h"
+#include <gst/gst.h>
+#include <malloc.h>
+
+
+Matrix matrix;
+
+
+int init_input(Matrix *m, int index, int port) {
+	if (!m || index < 0 || index >= m->size) {
+		return -1;
+	}
+
+	m->inputs[index].port = port;
+	gchar* source_name = g_strdup_printf("input_%d", index);
+	m->inputs[index].source = gst_element_factory_make("srtserversrc", source_name);
+	
+	m->inputs[index].queue = gst_element_factory_make("queue", g_strdup_printf("input_queue_%d", index));
+	g_free(source_name);
+
+	if (!m->inputs[index].source) {
+		g_printerr("Não foi possível criar o elemento srtserversrc para a entrada %d.\n", index);
+		return -1;
+	}
+	if (!m->inputs[index].queue) {
+		g_printerr("Não foi possível criar o elemento queue para a entrada %d.\n", index);
+		return -1;
+	}
+	g_object_set(G_OBJECT(m->inputs[index].source), "uri", g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->inputs[index].port), NULL);
+	g_object_set(G_OBJECT(m->inputs[index].source), "wait-for-connection", FALSE, NULL); // Não bloque a execução esperando por uma conexão
+	g_object_set(G_OBJECT(m->inputs[index].source), "keep-listening", TRUE, NULL); // aguarda novas conexões após a primeira conexão ser encerrada
+	g_object_set(G_OBJECT(m->inputs[index].queue), "max-size-buffers", 10, NULL);
+
+	return 0;
+}
+
+int init_output(Matrix *m, int index, int port) {
+	if (!m || index < 0 || index >= m->size) {
+		return -1;
+	}
+	m->outputs[index].port = port;
+	m->outputs[index].input_linked_number = -1; // Inicializa como não vinculado
+	gchar* sink_name = g_strdup_printf("output_%d", index);
+	m->outputs[index].sink = gst_element_factory_make("srtserversink", sink_name);
+	sink_name = g_strdup_printf("output_queue_%d", index);
+	m->outputs[index].queue = gst_element_factory_make("queue", sink_name);
+	g_free(sink_name);
+	if (!m->outputs[index].sink) {
+		g_printerr("Não foi possível criar o elemento srtserversink para a saída %d.\n", index);
+		return -1;
+	}
+	g_object_set(G_OBJECT(m->outputs[index].sink), "uri", g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->outputs[index].port), NULL);
+	g_object_set(G_OBJECT(m->outputs[index].queue), "max-size-buffers", 10, NULL);
+
+	return 0;
+}
+
+int add_fake_sink(GstElement* tee, int index) {
+	
+	gchar* sink_name = g_strdup_printf("fake_sink_%d", index);
+	GstElement* fake_sink = gst_element_factory_make("fakesink", sink_name);
+	g_free(sink_name);
+	if (!fake_sink) {
+		g_printerr("Não foi possível criar o elemento fakesink.\n");
+		return -1;
+	}
+
+	GstPad* sink_pad = gst_element_get_static_pad(fake_sink, "sink");
+	GstPad* tee_src_pad = gst_element_request_pad_simple(tee, "src_%u");
+
+
+	if (tee_src_pad == NULL || sink_pad == NULL) {
+		g_printerr(
+			"Não foi possível obter os pads do tee ou do sink.\n");
+
+		if (tee_src_pad != NULL) {
+			gst_element_release_request_pad(tee, tee_src_pad);
+			gst_object_unref(tee_src_pad);
+		}
+
+		if (sink_pad != NULL) {
+			gst_object_unref(sink_pad);
+		}
+
+		GstPadLinkReturn pad_link_result = gst_pad_link(tee_src_pad, sink_pad);
+		gst_object_unref(sink_pad);
+
+		if (pad_link_result != GST_PAD_LINK_OK) {
+			g_printerr(
+				"Não foi possível linkar o pad do tee com o pad do fakesink.\n");
+			gst_element_release_request_pad(tee, tee_src_pad);
+			gst_object_unref(tee_src_pad);
+			gst_object_unref(fake_sink);
+			return -1;
+		}
+	}
+	return 0;
+}
+int init_tee(Matrix *m, int index) {
+	if (!m || index < 0 || index >= m->size) {
+		return -1;
+	}
+	gchar* tee_name = g_strdup_printf("tee_%d", index);
+	m->tees[index] = gst_element_factory_make("tee", tee_name);
+	g_free(tee_name);
+	if (!m->tees[index]) {
+		g_printerr("Não foi possível criar o elemento tee para a entrada %d.\n", index);
+		return -1;
+	}
+	g_object_set(G_OBJECT(m->tees[index]), "allow-not-linked", TRUE, NULL);
+	//add_fake_sink(m->tees[index], index);
+	return 0;
+}
+
+Matrix* matrix_srt_init(int size, int inicial_port) {
+	
+	Matrix* m = create_matrix(size, inicial_port);
+	if (!m) {
+		return NULL; // Erro ao criar a matriz
+	}
+	for (int i = 0; i < size; i++) {
+
+		if (init_input(m, i, inicial_port + i) != 0) {
+			g_printerr("Não foi possível inicializar a entrada %d.\n", i);
+			free_matrix(m);
+			return NULL;
+		}
+		g_print("Input %d: Port %d, Source: %s\n", i, m->inputs[i].port, g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->inputs[i].port));
+		
+		if (init_output(m, i, inicial_port + size + i) != 0) {
+			g_printerr("Não foi possível inicializar a saída %d.\n", i);
+			free_matrix(m);
+			return NULL;
+		}
+		g_print("Output %d: Port %d, Sink: %s\n", i, m->outputs[i].port, g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->outputs[i].port));
+		if (init_tee(m, i) != 0) {
+			g_printerr("Não foi possível inicializar o tee %d.\n", i);
+			free_matrix(m);
+			return NULL;
+		}
+		g_print("Tee %d: Created successfully.\n", i);
+		if (!m->inputs[i].source || 
+			!m->outputs[i].sink  || 
+			!m->tees[i]          || 
+			!m->inputs[i].queue  ||
+			!m->outputs[i].queue) {
+			g_printerr("Não foi possível criar os elementos para a entrada %d e saída %d.\n", i, i);
+			free_matrix(m);
+			return NULL;
+		}
+
+		gst_bin_add_many(GST_BIN(m->pipeline), m->inputs[i].source, m->inputs[i].queue, m->tees[i], m->outputs[i].queue, m->outputs[i].sink, NULL);
+		g_print("Elements added to pipeline for input %d.\n", i);
+		
+		if (!gst_element_link_many(m->inputs[i].source, m->inputs[i].queue, m->tees[i], NULL)) {
+			g_printerr("Não foi possível linkar os elementos para a entrada %d, queue %d e tee %d.\n", i, i, i);
+			free_matrix(m);
+			return NULL;
+		}
+		if (!gst_element_link_many(m->outputs[i].queue, m->outputs[i].sink, NULL)) {
+			g_printerr("Não foi possível linkar os elementos para a saída %d.\n", i);
+			free_matrix(m);
+			return NULL;
+		}
+
+		g_print("Linking output %d to input %d.\n", i, i);
+		matrix_link(m, i, i);
+		g_print("Input %d linked to Output %d.\n", i, i);
+		
+		g_print("Input %d: Port %d, Source: %s\n", i, m->inputs[i].port, g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->inputs[i].port));
+		g_print("Output %d: Port %d, Sink: %s\n", i, m->outputs[i].port, g_strdup_printf("srt://0.0.0.0:%d?mode=listener", m->outputs[i].port));
+	}
+
+	return m;
+
+};
+
+Matrix* create_matrix(int size, int inicial_port) {
+	
+	Matrix *m = (Matrix*)malloc(sizeof(Matrix));
+	if (m) {
+
+		m->size = size;
+		m->inputs = (Input*)malloc(size * sizeof(Input));
+		m->outputs = (Output*)malloc(size * sizeof(Output));
+		m->tees = (GstElement**)malloc(size * sizeof(GstElement*));
+		m->pipeline = gst_pipeline_new("matrix-pipeline");
+
+		if (!m->inputs  || 
+			!m->outputs || 
+			!m->tees) {
+
+			free(m->inputs);
+			free(m->outputs);
+			free(m->tees);
+
+			if (m->pipeline != NULL) {
+				gst_object_unref(m->pipeline);
+			}
+			free(m);
+			
+			g_printerr("Erro ao alocar memória para a matriz.\n");
+			return NULL;
+		}
+		for (int i = 0; i < size; i++) {
+
+			m->inputs[i].port = inicial_port + i;
+			m->inputs[i].source = NULL; // Inicializa como NULL
+			m->inputs[i].queue = NULL; // Inicializa como NULL
+
+			m->outputs[i].port = inicial_port + size + i;
+			m->outputs[i].input_linked_number = -1; // Inicializa como não vinculado
+			m->outputs[i].sink = NULL; // Inicializa como NULL
+			m->outputs[i].tee_src_pad = NULL; // Inicializa como NULL
+			m->outputs[i].queue = NULL; // Inicializa como NULL
+			m->outputs[i].tee = NULL; // Inicializa como NULL
+
+
+		}
+		g_print("Matriz inicializada com sucesso.\n");
+		return m;
+	}
+	g_print("Erro ao alocar memória para a matriz.\n");
+	return NULL;
+}
+
+static GstPadProbeReturn relink_probe_callback(
+	GstPad* blocked_pad,
+	GstPadProbeInfo* info,
+	gpointer user_data)
+{
+	RelinkContext* context =
+		static_cast<RelinkContext*>(user_data);
+
+	Matrix* matrix = context->matrix;
+	Output* output = &matrix->outputs[context->output];
+
+	GstElement* old_tee = output->tee;
+	GstPad* old_tee_src_pad = output->tee_src_pad;
+
+	GstPad* old_sink_pad =
+		gst_element_get_static_pad(
+			output->queue,
+			"sink");
+
+	if (old_sink_pad == NULL) {
+		g_printerr(
+			"relink: não foi possível obter o pad antigo do sink.\n");
+
+		delete context;
+		return GST_PAD_PROBE_REMOVE;
+	}
+
+	gboolean unlinked = gst_pad_unlink(
+		old_tee_src_pad,
+		old_sink_pad);
+
+	gst_object_unref(old_sink_pad);
+
+	if (!unlinked) {
+		g_printerr(
+			"relink: não foi possível desligar o pad antigo.\n");
+
+		delete context;
+		return GST_PAD_PROBE_REMOVE;
+	}
+
+	gst_element_release_request_pad(
+		old_tee,
+		old_tee_src_pad);
+
+	gst_object_unref(old_tee_src_pad);
+
+	output->tee = NULL;
+	output->tee_src_pad = NULL;
+	output->input_linked_number = -1;
+
+	GstElement* new_tee =
+		matrix->tees[context->input];
+
+	GstPad* new_tee_src_pad =
+		gst_element_request_pad_simple(
+			new_tee,
+			"src_%u");
+
+	GstPad* new_sink_pad =
+		gst_element_get_static_pad(
+			output->queue,
+			"sink");
+
+	if (new_tee_src_pad == NULL ||
+		new_sink_pad == NULL) {
+		g_printerr(
+			"relink: não foi possível obter os novos pads.\n");
+
+		if (new_tee_src_pad != NULL) {
+			gst_element_release_request_pad(
+				new_tee,
+				new_tee_src_pad);
+
+			gst_object_unref(new_tee_src_pad);
+		}
+
+		if (new_sink_pad != NULL) {
+			gst_object_unref(new_sink_pad);
+		}
+
+		delete context;
+		return GST_PAD_PROBE_REMOVE;
+	}
+
+	GstPadLinkReturn link_result =
+		gst_pad_link(
+			new_tee_src_pad,
+			new_sink_pad);
+
+	gst_object_unref(new_sink_pad);
+
+	if (link_result != GST_PAD_LINK_OK) {
+		g_printerr(
+			"relink: não foi possível criar a nova ligação: %s\n",
+			gst_pad_link_get_name(link_result));
+
+		gst_element_release_request_pad(
+			new_tee,
+			new_tee_src_pad);
+
+		gst_object_unref(new_tee_src_pad);
+
+		delete context;
+		return GST_PAD_PROBE_REMOVE;
+	}
+
+	output->tee = new_tee;
+	output->tee_src_pad = new_tee_src_pad;
+	output->input_linked_number = context->input;
+
+	g_print(
+		"Saída %d agora está ligada à entrada %d.\n",
+		context->output,
+		context->input);
+
+	delete context;
+
+	return GST_PAD_PROBE_REMOVE;
+}
+
+static int link_output_now(
+	Matrix* matrix,
+	int input,
+	int output)
+{
+
+	
+	Output* output_data =
+		&matrix->outputs[output];
+
+	GstElement* tee =
+		matrix->tees[input];
+
+	GstPad* tee_src_pad =
+		gst_element_request_pad_simple(
+			tee,
+			"src_%u");
+
+	if (tee_src_pad == NULL) {
+		g_printerr(
+			"link_output_now: não foi possível obter "
+			"um request pad do tee %d.\n",
+			input);
+
+		return -1;
+	}
+
+	GstPad* sink_pad =
+		gst_element_get_static_pad(
+			output_data->queue,
+			"sink");
+
+	if (sink_pad == NULL) {
+		g_printerr(
+			"link_output_now: não foi possível obter "
+			"o pad da queue %d.\n",
+			output_data->queue);
+
+		gst_element_release_request_pad(
+			tee,
+			tee_src_pad);
+
+		gst_object_unref(tee_src_pad);
+
+		return -1;
+	}
+
+	GstPadLinkReturn link_result =
+		gst_pad_link(
+			tee_src_pad,
+			sink_pad);
+
+	gst_object_unref(sink_pad);
+
+	if (link_result != GST_PAD_LINK_OK) {
+		g_printerr(
+			"link_output_now: falha ao ligar "
+			"entrada %d à saída %d: %s\n",
+			input,
+			output,
+			gst_pad_link_get_name(link_result));
+
+		gst_element_release_request_pad(
+			tee,
+			tee_src_pad);
+
+		gst_object_unref(tee_src_pad);
+
+		return -1;
+	}
+
+	output_data->tee = tee;
+	output_data->tee_src_pad = tee_src_pad;
+	output_data->input_linked_number = input;
+
+	g_print(
+		"Saída %d ligada à entrada %d.\n",
+		output,
+		input);
+
+	return 0;
+}
+
+int matrix_link(
+	Matrix* matrix,
+	int input,
+	int output)
+{
+
+	
+	if (matrix == NULL) {
+		g_printerr(
+			"matrix_link: matriz não inicializada.\n");
+
+		return -1;
+	}
+
+	if (input < 0 ||
+		input >= matrix->size ||
+		output < 0 ||
+		output >= matrix->size) {
+		g_printerr(
+			"matrix_link: índices inválidos. "
+			"input=%d, output=%d, size=%d\n",
+			input,
+			output,
+			matrix->size);
+
+		return -1;
+	}
+
+	Output* output_data =
+		&matrix->outputs[output];
+
+	if (output_data->tee_src_pad == NULL) {
+		return link_output_now(
+			matrix,
+			input,
+			output);
+	}
+
+	// A partir daqui, a saída já possui uma ligação.
+	// Instale o pad probe para fazer a troca segura.
+	RelinkContext* context =
+		new RelinkContext;
+
+	context->matrix = matrix;
+	context->input = input;
+	context->output = output;
+
+	gulong probe_id =
+		gst_pad_add_probe(
+			output_data->tee_src_pad,
+			GST_PAD_PROBE_TYPE_IDLE,
+			relink_probe_callback,
+			context,
+			NULL);
+
+	if (probe_id == 0) {
+		g_printerr(
+			"matrix_link: não foi possível adicionar "
+			"o pad probe.\n");
+
+		delete context;
+		return -1;
+	}
+
+	return 0;
+}
+int matrix_unlink(Output* output) {
+	if (output == NULL) {
+      g_printerr("matrix_unlink: output não inicializado.\n");
+		return -1;
+	}
+	if (output->tee == NULL || output->tee_src_pad == NULL) {
+       g_printerr(
+			"matrix_unlink: tee ou tee_src_pad não inicializado. tee=%p, tee_src_pad=%p\n",
+			(void*)output->tee,
+			(void*)output->tee_src_pad);
+		return -1;
+	}
+
+	if (gst_pad_unlink(output->tee_src_pad, gst_element_get_static_pad(output->queue, "sink")) != TRUE) {
+        g_printerr(
+			"matrix_unlink: nao foi possivel desligar os pads. tee_src_pad=%p, queue=%p\n",
+			(void*)output->tee_src_pad,
+			(void*)output->queue);
+		return -1;
+	}
+
+	
+	output->input_linked_number = -1; // Reset input_linked_number
+	gst_element_release_request_pad(output->tee, output->tee_src_pad);
+	gst_object_unref(output->tee_src_pad);
+	output->tee_src_pad = NULL; // Reset tee_src_pad
+	output->tee = NULL; // Reset tee
+
+	return 0;
+}
+
+void free_matrix(Matrix* m) {
+
+	if (m == NULL) {
+		return;
+	}
+	
+	if (m->pipeline != NULL) {
+		gst_element_set_state(m->pipeline, GST_STATE_NULL);
+		gst_object_unref(m->pipeline);
+		m->pipeline = NULL;
+	}
+
+	free(m->inputs);
+	free(m->outputs);
+	free(m->tees);
+	free(m);
+	
+}
+
+int main(int argc, char** argv) {
+
+	gst_init(NULL, NULL);
+	g_print("Inicializando a matriz...\n");
+	Matrix* matrix = matrix_srt_init(2, 5000);
+
+	if (matrix == NULL) {
+		g_printerr("Erro ao inicializar a matriz.\n");
+		return -1;
+	}
+
+	g_print("Matriz inicializada com sucesso. Iniciando a pipeline...\n");
+
+	GstStateChangeReturn ret = gst_element_set_state(matrix->pipeline, GST_STATE_PLAYING);
+	if (ret == GST_STATE_CHANGE_FAILURE) {
+		g_printerr("Não foi possível mudar para o estado PLAYING.\n");
+		free_matrix(matrix);
+		return -1;
+	}
+	else if (ret == GST_STATE_CHANGE_NO_PREROLL) {
+		g_print("Pipeline está em estado PLAYING, mas não há preroll.\n");
+	}
+	
+	else if (ret == GST_STATE_CHANGE_SUCCESS) {
+		g_print("Pipeline mudou para o estado PLAYING com sucesso.\n");
+	}
+	else if (ret == GST_STATE_CHANGE_ASYNC) {
+		g_print("Pipeline está mudando para o estado PLAYING de forma assíncrona.\n");
+		// Aguarde até que a mudança de estado seja concluída
+		GstBus* bus = gst_element_get_bus(matrix->pipeline);
+		GstMessage* msg = gst_bus_timed_pop_filtered(
+			bus,
+			GST_CLOCK_TIME_NONE,
+			static_cast<GstMessageType>(GST_MESSAGE_ASYNC_DONE | GST_MESSAGE_ERROR));
+
+		if (msg != NULL) {
+			if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+				GError* err;
+				gchar* debug_info;
+
+				gst_message_parse_error(msg, &err, &debug_info);
+				g_printerr("Erro recebido do elemento %s: %s\n", GST_OBJECT_NAME(msg->src), err->message);
+				g_printerr("Informação de depuração: %s\n", debug_info ? debug_info : "nenhuma");
+				g_clear_error(&err);
+				g_free(debug_info);
+
+				gst_message_unref(msg);
+				gst_object_unref(bus);
+
+              g_printerr("main: erro ao mudar a pipeline para PLAYING.\n");
+				return -1;
+			}
+
+			else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ASYNC_DONE) {
+				g_print("Mudança de estado para PLAYING concluída.\n");
+			}
+			gst_message_unref(msg);
+		}
+		gst_object_unref(bus);
+	}
+
+	int i = 0;
+	int delay_seconds = 30; // Defina o tempo de espera desejado em segundos
+	
+	while (i < delay_seconds) {
+		GstMessage* m;
+		m = gst_bus_timed_pop(gst_element_get_bus(matrix->pipeline), 1*1000000000);
+		if (m) {
+			gst_message_unref(m);
+		}
+		i++;
+		//g_usleep(1 * G_USEC_PER_SEC); // Aguarda 1 segundo
+		g_print("Aguardando %d     \r", delay_seconds - i);
+	}
+
+	g_print("Alterando link\n");
+
+	int link_result = matrix_link(matrix, 1, 0);
+	link_result     = matrix_link(matrix, 0, 1);
+
+	g_print(
+		"Resultado da primeira troca: %d\n",
+		link_result);
+
+	g_usleep(30 * G_USEC_PER_SEC); // Aguarda 30 segundos
+	
+	link_result = matrix_link(matrix, 1, 1);
+	link_result = matrix_link(matrix, 0, 0);
+
+	g_print(
+		"Resultado da segunda troca: %d\n",
+		link_result);
+
+	g_print("link alterado\n");
+
+	i = 0;
+
+	while (i < delay_seconds) {
+		GstMessage* m;
+		m = gst_bus_timed_pop(gst_element_get_bus(matrix->pipeline), 1 * 1000000000);
+		if (m) {
+			gst_message_unref(m);
+		}
+		i++;
+		//g_usleep(1 * G_USEC_PER_SEC); // Aguarda 1 segundo
+		g_print("Aguardando %d     \r", delay_seconds - i);
+	}
+
+	g_usleep(1 * G_USEC_PER_SEC); // Aguarda 120 segundos para a transmissão
+	g_print("Terminando\n");
+	free_matrix(matrix);
+	return 0;
+}
